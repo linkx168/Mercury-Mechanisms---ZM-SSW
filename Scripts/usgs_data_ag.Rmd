@@ -1,0 +1,317 @@
+---
+title: "usgs_data_ag"
+author: "Denver Link"
+date: "2026-11-09"
+output: html_document
+editor_options: 
+  chunk_output_type: console
+---
+
+# Library
+```{r}
+library(tidyverse)
+```
+
+# Data
+```{r}
+usgs <- read_csv(file.path("G:",
+                            "Shared drives",
+                            "Hansen Lab",
+                            "RESEARCH PROJECTS",
+                            "MAISRC Mercury Pathways 53.2",
+                            "Data",
+                            "USGS",
+                            "Minnesota Walleye results_2026-11-06.csv"))
+```
+
+# Clean up Data
+```{r}
+glimpse(usgs)
+
+usgs_clean <- usgs %>% 
+  mutate(sample_date = mdy(sample_date)) %>% 
+  filter(year(sample_date) >= 2026) %>% 
+  rename(barcode = bottle)
+```
+
+# Bring in Metadata
+```{r}
+meta_data <- read_csv(file.path("G:",
+                            "Shared drives",
+                            "Hansen Lab",
+                            "RESEARCH PROJECTS",
+                            "MAISRC Mercury Pathways 53.2",
+                            "Data",
+                            "umn_collected_data",
+                            "sediment_plankton_porewater_metadata.csv"))
+glimpse(meta_data)
+
+meta_data <- meta_data %>% 
+  mutate(date = mdy(date)) %>% 
+  rename(sample_date = date,
+         site_name = site)
+
+site_dec <- read_csv(file.path("G:",
+                            "Shared drives",
+                            "Hansen Lab",
+                            "RESEARCH PROJECTS",
+                            "MAISRC Mercury Pathways 53.2",
+                            "Data",
+                            "umn_collected_data",
+                            "site_des.csv"))
+glimpse(site_dec)
+```
+
+# Ag
+```{r}
+hg_clean <- usgs_clean %>% 
+  left_join(meta_data, by = c("site_name", "barcode", "sample_date"))
+
+hg_clean <- hg_clean %>% 
+  left_join(site_dec %>% 
+              select(site, site_type_simple, detailed_ais, veg_notes, ais_notes, overall_notes) %>% 
+              rename(site_name = site), by = "site_name")
+rm(meta_data, site_dec, usgs, usgs_clean)
+```
+
+
+
+
+
+
+# quick look at data 11/9/2026 - this should probs me moved to a differetn script
+```{r}
+hg_clean %>% 
+  group_by(sample_type) %>% 
+  count()
+
+hg_clean %>% 
+  filter(sample_type == "Porewater") %>% 
+  group_by(lake, site_name, detailed_ais, analysis) %>% 
+  count() %>% 
+  print(n = nrow(.))
+
+hg_clean %>% 
+  filter(sample_type == "Porewater") %>% 
+  group_by(analysis) %>% 
+  count()
+
+hg_clean %>% 
+  filter(sample_type == "Porewater") %>% 
+  group_by(lake, site_type_simple, analysis) %>% 
+  summarise(mean = mean(result_value),
+            n = n())
+
+hg_porewater <- hg_clean %>%
+  filter(sample_type == "Porewater") %>%
+  select(
+    lake,
+    site_type_simple,
+    detailed_ais,
+    site_name,
+    analysis,
+    result_value
+  ) %>%
+  group_by(lake, site_name, analysis) %>%
+  mutate(
+    replicate_id = row_number()
+  ) %>%
+  ungroup() %>%
+  pivot_wider(
+    names_from = analysis,
+    values_from = result_value
+  ) %>%
+  mutate(
+    pct_mehg = (FMHG / FTHG) * 100
+  )
+
+hg_porewater %>% 
+  group_by(site_name) %>% 
+  count()
+
+hg_clean %>%
+  filter(sample_type == "Porewater") %>%
+  group_by(lake) %>%
+  group_split() %>%
+  purrr::map(~ {
+
+    ggplot(.x, aes(
+      x = detailed_ais,
+      y = result_value
+    )) +
+
+      # Overall AIS distribution
+      geom_boxplot(
+        aes(group = detailed_ais),
+        outlier.shape = NA,
+        alpha = 0.2,
+        fill = "grey70",
+        width = 0.7
+      ) +
+
+      # Individual site distributions
+      geom_boxplot(
+        aes(
+          group = interaction(detailed_ais, site_name),
+          fill = site_name
+        ),
+        outlier.shape = NA,
+        width = 0.12,
+        position = position_dodge(width = 0.55),
+        alpha = 0.7
+      ) +
+
+      # Individual observations
+      geom_point(
+        aes(
+          color = site_name,
+          group = site_name
+        ),
+        position = position_jitterdodge(
+          jitter.width = 0.08,
+          dodge.width = 0.55
+        ),
+        size = 2,
+        alpha = 0.8
+      ) +
+
+      facet_wrap(~analysis, scales = "free_y") +
+
+      labs(
+        title = unique(.x$lake),
+        x = "AIS classification",
+        y = "Mercury concentration",
+        fill = "Site",
+        color = "Site"
+      ) +
+
+      theme_bw() +
+      theme(
+        legend.position = "bottom"
+      )
+  })
+
+# paired FMHG and FTGH concentrations
+porewater_concentration_plots <- hg_porewater %>%
+  group_by(lake) %>%
+  group_split() %>%
+  map(~ {
+    ggplot(.x, aes(x = FTHG, y = FMHG, color = detailed_ais)) +
+      geom_abline(
+        intercept = 0,
+        slope = 1,
+        linetype = "dashed",
+        color = "grey50"
+      ) +
+      geom_point(size = 3, alpha = 0.8) +
+      coord_equal() +
+      labs(
+        title = unique(.x$lake),
+        x = "Filtered total Hg (FTHG)",
+        y = "Filtered methylmercury (FMHG)",
+        color = "AIS category"
+      ) +
+      theme_bw() +
+      theme(
+        plot.title = element_text(face = "bold"),
+        legend.position = "bottom"
+      )
+  })
+
+names(porewater_concentration_plots) <- hg_porewater %>%
+  distinct(lake) %>%
+  pull(lake)
+
+porewater_concentration_plots
+
+# percent MeHg
+porewater_pct_plots <- hg_porewater %>%
+  filter(!is.na(pct_mehg), is.finite(pct_mehg)) %>%
+  group_by(lake) %>%
+  group_split() %>%
+  map(~ {
+    ggplot(.x, aes(x = detailed_ais, y = pct_mehg)) +
+
+      # Overall distribution within each AIS category
+      geom_boxplot(
+        aes(group = detailed_ais),
+        outlier.shape = NA,
+        fill = "grey80",
+        alpha = 0.5,
+        width = 0.7
+      ) +
+
+      # Individual site-level distributions
+      geom_boxplot(
+        aes(
+          group = interaction(detailed_ais, site_name),
+          fill = site_name
+        ),
+        outlier.shape = NA,
+        width = 0.15,
+        position = position_dodge(width = 0.6),
+        alpha = 0.8
+      ) +
+
+      # Individual replicate measurements
+      geom_point(
+        aes(color = site_name),
+        position = position_jitterdodge(
+          jitter.width = 0.08,
+          dodge.width = 0.6
+        ),
+        size = 2.5,
+        alpha = 0.85
+      ) +
+
+      labs(
+        title = unique(.x$lake),
+        x = "AIS category",
+        y = "MeHg as % of filtered total Hg",
+        fill = "Site",
+        color = "Site"
+      ) +
+      theme_bw() +
+      theme(
+        plot.title = element_text(face = "bold"),
+        legend.position = "bottom"
+      )
+  })
+
+names(porewater_pct_plots) <- hg_porewater %>%
+  distinct(lake) %>%
+  pull(lake)
+
+porewater_pct_plots
+```
+
+# save plots
+```{r}
+plot_dir <- "Porewater Plots"
+
+dir.create(plot_dir, showWarnings = FALSE)
+
+# Save concentration plots
+pdf(
+  file = file.path(plot_dir, "Porewater_Hg_Concentrations.pdf"),
+  width = 10,
+  height = 7
+)
+
+walk(porewater_concentration_plots, print)
+
+dev.off()
+
+
+# Save percentage MeHg plots
+pdf(
+  file = file.path(plot_dir, "Porewater_MeHg_Percentage.pdf"),
+  width = 10,
+  height = 7
+)
+
+walk(porewater_pct_plots, print)
+
+dev.off()
+```
+
