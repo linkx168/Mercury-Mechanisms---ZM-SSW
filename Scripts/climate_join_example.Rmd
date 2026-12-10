@@ -20,9 +20,9 @@ library(arrow) # reading in climate data
 # Data
 ```{r}
 #reading in parquet files
-clim <- open_dataset(file.path("D:", # you may have to change this to match your local letter for g drive
+clim <- open_dataset(file.path("G:", # you may have to change this to match your local letter for g drive
                                "Shared drives",
-                               "Hansen Lab",
+                               "Hansen lab Lake data resources",
                                "MN_Lake_Temp_Data",
                                "air_temps",
                                "nclim_lake_daily"),
@@ -319,5 +319,56 @@ clim %>%
   geom_line(alpha = 0.6) 
 
 #we see mille lacs, red, and low all have data
+```
+
+# rolling average across three year periods 
+```{r}
+avg <- clim %>%
+  #this is just an initial filter to work faster bc I am working in more recent time periods
+  filter(year(date) > 2000) %>% 
+  mutate(
+    gdd0_day  = pmax(tavg - 0,  0),
+    gdd5_day  = pmax(tavg - 5,  0),
+    gdd10_day = pmax(tavg - 10, 0)
+  ) %>%
+  group_by(lake_id, year) %>%
+  summarise(
+    gdd0  = sum(gdd0_day, na.rm = TRUE),
+    gdd5  = sum(gdd5_day, na.rm = TRUE),
+    gdd10 = sum(gdd10_day, na.rm = TRUE),
+    .groups = "drop"
+  ) %>% 
+  collect() 
+glimpse(avg)
+
+gdd_3yr <- avg %>%
+  left_join(
+    avg %>%
+      transmute(
+        lake_id,
+        year = year + 1,
+        gdd0_lag1 = gdd0,
+        gdd5_lag1 = gdd5,
+        gdd10_lag1 = gdd10
+      ),
+    by = c("lake_id", "year")
+  ) %>%
+  left_join(
+    avg %>%
+      transmute(
+        lake_id,
+        year = year + 2,
+        gdd0_lag2 = gdd0,
+        gdd5_lag2 = gdd5,
+        gdd10_lag2 = gdd10
+      ),
+    by = c("lake_id", "year")
+  ) %>%
+  mutate(
+    gdd0_3yr_avg = rowMeans(cbind(gdd0, gdd0_lag1, gdd0_lag2), na.rm = FALSE),
+    gdd5_3yr_avg = rowMeans(cbind(gdd5, gdd5_lag1, gdd5_lag2), na.rm = FALSE),
+    gdd10_3yr_avg = rowMeans(cbind(gdd10, gdd10_lag1, gdd10_lag2), na.rm = FALSE)
+  )
+write_csv(gdd_3yr, "gdd_3yr_avg.csv")
 ```
 
