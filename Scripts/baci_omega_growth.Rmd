@@ -1,0 +1,428 @@
+---
+title: "baci_omega_growth"
+output: html_document
+date: "2026-12-09"
+editor_options: 
+  chunk_output_type: console
+---
+
+# library
+```{r}
+library(brms)
+library(emmeans)
+library(tidybayes)
+```
+
+# data
+```{r}
+#these are the indiviudal model estiamtes for each parameter 
+dat.out <- fread('estimate_par_VB_walkG_R1.txt')
+
+#[insert river look up table created in modeling]
+
+#temperature data - update to drive pathway when drive for desktop works
+# gdd_3yr <- read_csv(file.path("G:",
+#                           "Shared drives",
+#                           "Hansen Lab",
+#                           "RESEARCH PROJECTS",
+#                           "MAISRC Mercury Pathways 53.2",
+#                           "Data",
+#                           "gdd_3yr_avg.csv"))
+
+gdd_3yr <- read_csv("gdd_3yr_avg.csv")
+
+#lake/model xwalk
+river_lookup <- read_csv("river_lookup.csv")
+```
+
+# omega dataset
+```{r}
+#first build an omega dataset for every posterior draw
+# Extract Linf and K column names
+linf_cols <- grep("^Linf[0-9]+_[0-9]{4}$",
+                  names(dat.out), value = TRUE)
+
+k_cols <- grep("^K[0-9]+_[0-9]{4}$",
+               names(dat.out), value = TRUE)
+
+# Confirm the number of columns matches
+length(linf_cols)
+length(k_cols)
+
+# Create a lookup table from Linf column names
+omega_lookup <- tibble(
+  Linf_col = linf_cols
+) %>%
+  mutate(
+    lake_index = as.integer(str_extract(Linf_col, "(?<=Linf)[0-9]+")),
+    year = as.integer(str_extract(Linf_col, "[0-9]{4}$")),
+    K_col = paste0("K", lake_index, "_", year)
+  )
+
+# Check every matching K column exists
+stopifnot(all(omega_lookup$K_col %in% names(dat.out)))
+
+# Calculate omega for every posterior draw and lake-year
+omega_draws <- as.data.frame(
+  Map(
+    function(linf_col, k_col) {
+      dat.out[[linf_col]] * dat.out[[k_col]]
+    },
+    omega_lookup$Linf_col,
+    omega_lookup$K_col
+  )
+)
+
+names(omega_draws) <- paste0(
+  "lake", omega_lookup$lake_index, "_", omega_lookup$year
+)
+
+# Convert to long format
+omega_draws_long <- omega_draws %>%
+  mutate(draw = row_number()) %>%
+  pivot_longer(
+    cols = -draw,
+    names_to = "lake_year",
+    values_to = "omega"
+  ) %>%
+  extract(
+    lake_year,
+    into = c("lake_index", "year"),
+    regex = "^lake([0-9]+)_([0-9]{4})$",
+    convert = TRUE
+  ) %>% 
+  left_join(river_lookup %>% 
+              rename(lake_index = River_jags)) %>% 
+  select(-lake_index) %>% 
+  rename(lake = River_original)
+glimpse(omega_draws_long)
+
+n_distinct(omega_draws_long$draw)
+n_distinct(omega_draws_long$lake)
+n_distinct(omega_draws_long$year)
+range(omega_draws_long$year)
+
+#double check that we rearranged correctly 
+GM_Omega_Data_FINAL <- read_csv("GM_Omega_Data_FINAL.csv") %>% 
+  mutate(lake = as.factor(lake))
+
+omega_draws_long %>% 
+  filter(lake == '3057600') %>% 
+  group_by(lake, year) %>% 
+  summarise(median_omega = median(omega),
+            low = quantile(omega, probs = 0.025),
+            high = quantile(omega, probs = 0.975),
+            sd_long = sd(omega)) %>% 
+  mutate(lake = as.factor(lake)) %>% 
+  left_join(GM_Omega_Data_FINAL) %>% 
+  filter(!is.na(Lat)) %>% 
+  select(lake, year, low, lower, median_omega, Omega_HPD, high, upper, sd_long, sd)
+#sweet, we can see here that we grabbed the same draws as the summary above, now lets get to some post-hoc modeling
+
+#do a little clean up 
+rm(omega_draws, omega_lookup, k_cols, linf_cols, GM_Omega_Data_FINAL)
+```
+
+# lake meta data for modeling
+```{r}
+# post-hoc modeling
+lake_meta <- GM_Omega_Data_FINAL %>%
+  distinct(lake, year, zm_lake, assigned_zm_year, period)
+
+lake_meta <- lake_meta %>% 
+  left_join(gdd_3yr %>% 
+              rename(lake = lake_id) %>% 
+              mutate(lake = as.factor(lake))) 
+rm(gdd_3yr)
+
+
+```
+
+
+# prep data for baci
+```{r}
+omega_draws_long <- omega_draws_long %>% 
+  mutate(lake = as.factor(lake)) %>% 
+  left_join(lake_meta, by = c("lake", "year")) %>% 
+  filter(!is.na(zm_lake)) %>% 
+  mutate(time_relative = year - assigned_zm_year)
+#here we are only taking observed lake years where before draws were for all combinations of lake-years
+#812 obs lake-years x 15000 draws = 12180000
+
+omega_draws_long %>% 
+  summarise(
+  n_rows = n(),
+  n_lakes = n_distinct(lake),,
+  n_lake_years = n_distinct(lake,year),
+  n_draws = n_distinct(draw),
+  na_lake_info = sum(is.na(zm_lake)),
+  max_gdd5 = max(gdd5),
+  min_gdd5 = min(gdd5)
+)
+
+omega_draws_long %>% 
+  group_by(lake, period) %>% 
+  summarise(gdd5 = mean(gdd5)) %>% 
+  pivot_wider(id_cols = lake,names_from = period,values_from = gdd5) %>% 
+  mutate(diff_gdd5 = after-before) %>% 
+  ggplot() +
+  geom_histogram(aes(diff_gdd5))
+
+glimpse(omega_draws_long)
+omega_draws_long <- omega_draws_long %>% 
+  mutate(year = factor(year))
+
+#set the seed
+set.seed(10)
+
+# Randomly sample 200 distinct first-stage posterior draws
+n_draws <- 200
+
+sampled_draws <- sample(
+  unique(omega_draws_long$draw),
+  size = min(n_draws, n_distinct(omega_draws_long$draw))
+)
+length(sampled_draws)
+
+output_dir <- "omega_emmeans_fits"
+dir.create(output_dir, showWarnings = FALSE)
+
+all_contrasts <- vector("list", length(sampled_draws))
+fit_status <- vector("list", length(sampled_draws))
+
+#scale gdd
+gdd5_mean <- omega_draws_long %>% 
+  distinct(lake, year, gdd5) %>% 
+  summarise(gdd5_mean = mean(gdd5),
+            gdd5_sd = sd(gdd5)) %>% 
+  pull(gdd5_mean)
+
+gdd5_sd <- omega_draws_long %>% 
+  distinct(lake, year, gdd5) %>% 
+  summarise(gdd5_mean = mean(gdd5),
+            gdd5_sd = sd(gdd5)) %>% 
+  pull(gdd5_sd)
+
+
+for (i in seq_along(sampled_draws)) {
+  
+  d <- sampled_draws[i]
+  
+  message("Model ", i, " of ", length(sampled_draws),
+          " | first-stage draw: ", d)
+  
+  data_trial <- omega_draws_long %>%
+    filter(draw == d) %>%
+    select(omega, zm_lake, period, lake, year, gdd5) %>%
+    mutate(
+      lake = factor(lake),
+      year = factor(year),
+      zm_lake = factor(zm_lake),
+      period = factor(period, levels = c("before", "after"))
+    ) %>%
+    mutate(gdd5_scaled = (gdd5 - gdd5_mean) / gdd5_sd) %>% 
+    droplevels()
+  
+  result <- tryCatch({
+    
+    fit_i <- brm(
+      omega ~ zm_lake * period + gdd5_scaled +
+        (1 | lake) + (1 | year),
+      data = data_trial,
+      family = gaussian(),
+      chains = 3,
+      iter = 2000,
+      warmup = 500,
+      cores = 2,
+      seed = 1000 + i,
+      refresh = 0
+    )
+    
+    # Save each fitted model
+    saveRDS(
+      fit_i,
+      file = file.path(output_dir, paste0("fit_draw_", d, ".rds"))
+    )
+    
+    # Population-level estimated means for each group and period
+    emm <- emmeans(
+      fit_i,
+      ~ zm_lake * period,
+      at = list(gdd5_scaled = 0),
+      re_formula = NA,
+      epred = TRUE
+    ) %>%
+      gather_emmeans_draws() %>%
+      select(.draw, zm_lake, period, .value)
+    
+    # One row per posterior draw, with four predicted means
+    means_wide <- emm %>%
+      pivot_wider(
+        names_from = c(zm_lake, period),
+        values_from = .value,
+        names_glue = "{zm_lake}_{period}"
+      )
+    
+    # Calculate contrasts within each posterior draw
+    contrasts_i <- means_wide %>%
+      mutate(
+        first_stage_draw = d,
+        diff_un = uninvaded_after - uninvaded_before,
+        diff_zm = ZM_after - ZM_before,
+        diff_of_diff = diff_zm - diff_un
+      )
+    
+    list(
+      contrasts = contrasts_i,
+      status = data.frame(
+        first_stage_draw = d,
+        success = TRUE,
+        message = NA_character_
+      )
+    )
+    
+  }, error = function(e) {
+    
+    list(
+      contrasts = NULL,
+      status = data.frame(
+        first_stage_draw = d,
+        success = FALSE,
+        message = conditionMessage(e)
+      )
+    )
+  })
+  
+  all_contrasts[[i]] <- result$contrasts
+  fit_status[[i]] <- result$status
+  
+  # Save progress after every model
+  saveRDS(
+    bind_rows(all_contrasts),
+    file = file.path(output_dir, "contrasts_progress.rds")
+  )
+}
+
+# Combine results
+all_contrasts <- bind_rows(all_contrasts)
+fit_status <- bind_rows(fit_status)
+
+saveRDS(all_contrasts, file.path(output_dir, "all_contrasts.rds"))
+write.csv(fit_status, file.path(output_dir, "fit_status.csv"),
+          row.names = FALSE)
+
+table(fit_status$success)
+#sweet, they all fit. Lets use the output
+
+lake_meta %>% 
+  filter(!is.na(zm_lake)) %>% 
+  distinct(lake, zm_lake) %>% 
+  group_by(zm_lake) %>% 
+  count()
+
+#find the median values of every "first_stage_draw
+post_hoc_sum <- all_contrasts %>% 
+  group_by(first_stage_draw) %>% 
+  median_qi()
+glimpse(post_hoc_sum)
+
+post_hoc_sum %>% 
+  mutate(pct_change_n = (uninvaded_after - uninvaded_before)/uninvaded_before *100,
+         pct_change_y = (ZM_after - ZM_before)/ZM_before*100) %>% 
+  summarise(avg_nn = median(uninvaded_before),
+            avg_ny = median(uninvaded_after),
+            avg_yn = median(ZM_before),
+            avg_yy = median(ZM_after),
+            
+            avg_diff_n = median(diff_un),
+            avg_diff_zm = median(diff_zm),
+            
+            avg_diff_of_diff = median(diff_of_diff),
+            
+            pct_change_n = median(pct_change_n),
+            pact_change_y = median(pct_change_y))
+
+post_hoc_sum %>%
+  summarise(
+    n_draws = n(),
+    pct_below_zero = mean(diff_of_diff <= 0, na.rm = TRUE) * 100,
+  )
+
+post_hoc_sum %>% 
+  ggplot()+
+  geom_density(aes(x = diff_of_diff)) +
+  geom_vline(xintercept = c(0))
+ggsave("post_hoc_diff_of_diff.jpg")
+
+median_lines_plot <- post_hoc_sum %>%
+  select(first_stage_draw,
+         uninvaded_before,
+         uninvaded_after,
+         ZM_before,
+         ZM_after) %>% 
+  pivot_longer(cols = c("uninvaded_before",
+                        "uninvaded_after",
+                        "ZM_before",
+                        "ZM_after"), 
+               names_to = "interaction",
+               values_to = "omega") %>%
+  mutate(zm_lake = case_when(str_detect(interaction, "uninvaded") ~ "Uninvaded",
+                             TRUE ~ "ZM"),
+         zm_sample = case_when(str_detect(interaction, "before") ~ "Before",
+                               TRUE ~ "After"),
+         zm_sample = as.factor(zm_sample),
+         factor(zm_sample, levels = c("Before", "After"))) %>% 
+  group_by(zm_lake, zm_sample) %>% 
+  summarize(median_omega = median(omega), .groups = "drop") 
+
+post_hoc_sum %>% 
+  select(first_stage_draw,
+         uninvaded_before,
+         uninvaded_after,
+         ZM_before,
+         ZM_after) %>% 
+  pivot_longer(cols = c("uninvaded_before",
+                        "uninvaded_after",
+                        "ZM_before",
+                        "ZM_after"), 
+               names_to = "interaction",
+               values_to = "omega") %>%
+  mutate(zm_lake = case_when(str_detect(interaction, "uninvaded") ~ "Uninvaded",
+                             TRUE ~ "ZM"),
+         zm_sample = case_when(str_detect(interaction, "before") ~ "Before",
+                               TRUE ~ "After"),
+         zm_sample = as.factor(zm_sample),
+         zm_sample = factor(zm_sample, levels = c("Before", "After"))) %>% 
+  ggplot(aes(x = zm_sample, y = omega, color = zm_lake, shape = zm_lake)) +
+  stat_pointinterval(
+    .width = c(.66, .95),
+    show.legend = F,
+    position = position_dodge(width = 0.2)
+  )  +
+  scale_shape_manual("Sample Invasion",
+                     values = c(17, 16)) +
+  geom_line(
+    data = median_lines_plot,
+    aes(x = zm_sample, y = median_omega, group = zm_lake),
+    position = position_dodge(width = 0.1), # Align lines with intervals
+    inherit.aes = FALSE,
+    key_glyph = "rect",
+    #color = c("lightblue", "lightblue", "salmon", "salmon")
+  ) +
+  ylab("Omega") +
+  xlab("") +
+  scale_color_manual("Lake Invasion", 
+                     values = c("lightblue", "salmon")) +
+  theme_minimal() +
+  theme(
+    legend.position = "bottom",
+    panel.grid.major.x = element_blank(),
+    #axis.text.x = element_text(angle = 45, hjust = 1, size = 7),
+    axis.title.y = element_text(size = 10),
+    strip.background = element_rect(color = "black", fill = NA, linewidth  = 0.5),
+    strip.text = element_text(face = "bold", size = 6),
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.5) 
+  ) 
+ggsave("post_hoc_baci.jpg")
+```
+
