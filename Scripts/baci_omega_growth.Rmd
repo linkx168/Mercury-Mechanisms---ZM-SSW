@@ -310,15 +310,13 @@ fit_status <- bind_rows(fit_status)
 saveRDS(all_contrasts, file.path(output_dir, "all_contrasts.rds"))
 write.csv(fit_status, file.path(output_dir, "fit_status.csv"),
           row.names = FALSE)
+```
 
+# output viz
+```{r}
 table(fit_status$success)
 #sweet, they all fit. Lets use the output
 
-lake_meta %>% 
-  filter(!is.na(zm_lake)) %>% 
-  distinct(lake, zm_lake) %>% 
-  group_by(zm_lake) %>% 
-  count()
 
 #find the median values of every "first_stage_draw
 post_hoc_sum <- all_contrasts %>% 
