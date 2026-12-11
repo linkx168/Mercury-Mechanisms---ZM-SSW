@@ -11,6 +11,7 @@ editor_options:
 library(brms)
 library(emmeans)
 library(tidybayes)
+library(tidyverse)
 ```
 
 # data
@@ -33,6 +34,9 @@ gdd_3yr <- read_csv("gdd_3yr_avg.csv")
 
 #lake/model xwalk
 river_lookup <- read_csv("river_lookup.csv")
+
+#data that go into model
+model_data <- read_csv("model_data.csv")
 ```
 
 # omega dataset
@@ -120,7 +124,7 @@ omega_draws_long %>%
 #sweet, we can see here that we grabbed the same draws as the summary above, now lets get to some post-hoc modeling
 
 #do a little clean up 
-rm(omega_draws, omega_lookup, k_cols, linf_cols, GM_Omega_Data_FINAL)
+rm(omega_draws, omega_lookup, k_cols, linf_cols)
 ```
 
 # lake meta data for modeling
@@ -128,6 +132,7 @@ rm(omega_draws, omega_lookup, k_cols, linf_cols, GM_Omega_Data_FINAL)
 # post-hoc modeling
 lake_meta <- GM_Omega_Data_FINAL %>%
   distinct(lake, year, zm_lake, assigned_zm_year, period)
+rm(GM_Omega_Data_FINAL)
 
 lake_meta <- lake_meta %>% 
   left_join(gdd_3yr %>% 
@@ -135,11 +140,142 @@ lake_meta <- lake_meta %>%
               mutate(lake = as.factor(lake))) 
 rm(gdd_3yr)
 
+#now lets add in if aging str changed
+check <- model_data %>% 
+  ungroup() %>% 
+  #take the obs aging str when alk is not year, but when it is year use the alk aging str
+  mutate(aging_str_used = case_when(alk != "year" | is.na(alk) ~ aging_structure_1,
+                                  TRUE ~ alk_age_str)) %>% 
+  distinct(River, period, aging_str_used) %>% 
+  mutate(used_aging_str_simple = case_when(aging_str_used == "calcified_structure" ~ "hard_str",
+                                           aging_str_used == "otolith" ~ "hard_str",
+                                           aging_str_used == "cleithrum" ~ "hard_str",
+                                           aging_str_used == "spine_dorsal" ~ "hard_str",
+                                           aging_str_used == "spine" ~ "hard_str",
+                                           aging_str_used == "fin_mark" ~ "hard_str",
+                                           aging_str_used == "field" ~ "direct_obs",
+                                           aging_str_used == "scale" ~ "scale",
+                                           TRUE ~ NA)) 
 
+check <- model_data %>% 
+  ungroup() %>% 
+  mutate(
+    aging_str_used = case_when(
+      alk != "year" | is.na(alk) ~ aging_structure_1,
+      TRUE ~ alk_age_str
+    ),
+    used_aging_str_simple = case_when(
+      aging_str_used %in% c(
+        "calcified_structure", "otolith", "cleithrum",
+        "spine_dorsal", "spine", "fin_mark"
+      ) ~ "hard_str",
+      aging_str_used == "field" ~ "direct_obs",
+      aging_str_used == "scale" ~ "scale",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  distinct(River, period, used_aging_str_simple) %>%
+  group_by(River, period) %>%
+  summarise(
+    aging_structures = paste(
+      sort(used_aging_str_simple),
+      collapse = ", "
+    ),
+    .groups = "drop"
+  ) %>%
+  pivot_wider(
+    names_from = period,
+    values_from = aging_structures
+  ) %>% 
+  mutate(aging_str_changed = case_when(after != before ~ "y",
+                                       TRUE ~ "n"))
+
+check_summary <- check %>%
+  mutate(
+    same = before == after,
+    diff = before != after,
+    multi_before = str_detect(coalesce(before, ""), ","),
+    multi_after = str_detect(coalesce(after, ""), ","),
+    multi_either = multi_before | multi_after,
+  ) %>%
+  summarise(
+    n = n(),
+    same = sum(same),
+    different = sum(diff),
+    multi_before = sum(multi_before),
+    multi_after = sum(multi_after),
+    multi_either = sum(multi_either),
+  ) %>%
+  mutate(
+    across(-n, ~ .x / n, .names = "prop_{.col}")
+  )
+glimpse(check_summary)
+
+#plotting these 
+all_categories <- sort(unique(c(
+  check$before,
+  check$after
+))) %>%
+  na.omit()
+
+transition_counts <- check %>%
+  filter(!is.na(before), !is.na(after)) %>%
+  count(before, after, name = "n") %>%
+  complete(
+    before = all_categories,
+    after = all_categories,
+    fill = list(n = 0)
+  ) %>%
+  mutate(
+    transition = if_else(before == after, "No change", "Changed")
+  )
+
+ggplot(transition_counts, aes(x = after, y = before, fill = n)) +
+  geom_tile(color = "white", linewidth = 0.7) +
+  # Highlight the diagonal
+  geom_tile(
+    data = filter(transition_counts, before == after),
+    fill = NA,
+    color = "black",
+    linewidth = 1.2
+  ) +
+  geom_text(aes(label = ifelse(n == 0, "", n)), size = 4) +
+  scale_x_discrete(limits = all_categories) +
+  scale_y_discrete(limits = rev(all_categories)) +
+  scale_fill_gradient(
+  low = "white",
+  high = "steelblue4"
+) +
+  labs(
+    x = "After exposure",
+    y = "Before exposure",
+    fill = "Number of lakes",
+    title = "Changes in aging structures between exposure periods",
+    subtitle = "Diagonal = no change in aging structures; off-diagonal = change"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    panel.grid = element_blank()
+  )
+rm(all_categories, transition_counts, check_summary)
+
+#xwalk for aging str change 
+aging_change <- check %>% 
+  rename(lake = River,
+         before_aging_str = before,
+         after_aging_str = after) %>% 
+  mutate(lake = as.factor(lake))
+
+glimpse(lake_meta)
+
+#join if aging str changed 
+lake_meta <- lake_meta %>% 
+  left_join(aging_change)
+rm(aging_change, check)
 ```
 
-
-# prep data for baci
+# BACI with temp
 ```{r}
 omega_draws_long <- omega_draws_long %>% 
   mutate(lake = as.factor(lake)) %>% 
@@ -312,6 +448,179 @@ write.csv(fit_status, file.path(output_dir, "fit_status.csv"),
           row.names = FALSE)
 ```
 
+# BACI with temp/aging str
+```{r}
+omega_draws_long <- omega_draws_long %>% 
+  mutate(lake = as.factor(lake)) %>% 
+  left_join(lake_meta, by = c("lake", "year")) %>% 
+  filter(!is.na(zm_lake)) %>% 
+  mutate(time_relative = year - assigned_zm_year)
+#here we are only taking observed lake years where before draws were for all combinations of lake-years
+#812 obs lake-years x 15000 draws = 12180000
+
+omega_draws_long %>% 
+  summarise(
+  n_rows = n(),
+  n_lakes = n_distinct(lake),,
+  n_lake_years = n_distinct(lake,year),
+  n_draws = n_distinct(draw),
+  na_lake_info = sum(is.na(zm_lake)),
+  max_gdd5 = max(gdd5),
+  min_gdd5 = min(gdd5)
+)
+
+omega_draws_long %>% 
+  group_by(lake, period) %>% 
+  summarise(gdd5 = mean(gdd5)) %>% 
+  pivot_wider(id_cols = lake,names_from = period,values_from = gdd5) %>% 
+  mutate(diff_gdd5 = after-before) %>% 
+  ggplot() +
+  geom_histogram(aes(diff_gdd5))
+
+glimpse(omega_draws_long)
+omega_draws_long <- omega_draws_long %>% 
+  mutate(year = factor(year))
+
+#set the seed
+set.seed(10)
+
+# Randomly sample 200 distinct first-stage posterior draws
+n_draws <- 200
+
+sampled_draws <- sample(
+  unique(omega_draws_long$draw),
+  size = min(n_draws, n_distinct(omega_draws_long$draw))
+)
+length(sampled_draws)
+
+output_dir <- "omega_emmeans_fits"
+dir.create(output_dir, showWarnings = FALSE)
+
+all_contrasts <- vector("list", length(sampled_draws))
+fit_status <- vector("list", length(sampled_draws))
+
+#scale gdd
+gdd5_mean <- omega_draws_long %>% 
+  distinct(lake, year, gdd5) %>% 
+  summarise(gdd5_mean = mean(gdd5),
+            gdd5_sd = sd(gdd5)) %>% 
+  pull(gdd5_mean)
+
+gdd5_sd <- omega_draws_long %>% 
+  distinct(lake, year, gdd5) %>% 
+  summarise(gdd5_mean = mean(gdd5),
+            gdd5_sd = sd(gdd5)) %>% 
+  pull(gdd5_sd)
+
+
+for (i in seq_along(sampled_draws)) {
+  
+  d <- sampled_draws[i]
+  
+  message("Model ", i, " of ", length(sampled_draws),
+          " | first-stage draw: ", d)
+  
+  data_trial <- omega_draws_long %>%
+    filter(draw == d) %>%
+    select(omega, zm_lake, period, lake, year, gdd5, aging_str_changed) %>%
+    mutate(
+      lake = factor(lake),
+      year = factor(year),
+      zm_lake = factor(zm_lake),
+      period = factor(period, levels = c("before", "after"))
+    ) %>%
+    mutate(gdd5_scaled = (gdd5 - gdd5_mean) / gdd5_sd) %>% 
+    droplevels()
+  
+  result <- tryCatch({
+    
+    fit_i <- brm(
+      omega ~ zm_lake * period * aging_str_changed + gdd5_scaled +
+        (1 | lake) + (1 | year),
+      data = data_trial,
+      family = gaussian(),
+      chains = 3,
+      iter = 2000,
+      warmup = 500,
+      cores = 2,
+      seed = 1000 + i,
+      refresh = 0
+    )
+    
+    # Save each fitted model
+    saveRDS(
+      fit_i,
+      file = file.path(output_dir, paste0("fit_draw_", d, ".rds"))
+    )
+    
+    # Population-level estimated means for each group and period
+    emm <- emmeans(
+      fit_i,
+      ~ zm_lake * period * aging_str_changed,
+      at = list(gdd5_scaled = 0),
+      re_formula = NA,
+      epred = TRUE
+    ) %>%
+      gather_emmeans_draws() %>%
+      select(.draw, zm_lake, period, aging_str_changed, .value)
+    
+    # One row per posterior draw, with four predicted means
+    means_wide <- emm %>%
+      pivot_wider(
+        names_from = c(zm_lake, period),
+        values_from = .value,
+        names_glue = "{zm_lake}_{period}"
+      )
+
+    contrasts_i <- means_wide %>%
+      mutate(
+        first_stage_draw = d,
+        diff_un = uninvaded_after - uninvaded_before,
+        diff_zm = ZM_after - ZM_before,
+        diff_of_diff = diff_zm - diff_un
+      )
+
+    list(
+      contrasts = contrasts_i,
+      status = data.frame(
+        first_stage_draw = d,
+        success = TRUE,
+        message = NA_character_
+      )
+    )
+
+  }, error = function(e) {
+
+    list(
+      contrasts = NULL,
+      status = data.frame(
+        first_stage_draw = d,
+        success = FALSE,
+        message = conditionMessage(e)
+      )
+    )
+  })
+
+  all_contrasts[[i]] <- result$contrasts
+  fit_status[[i]] <- result$status
+
+  saveRDS(
+    bind_rows(all_contrasts),
+    file = file.path(output_dir, "contrasts_progress.rds")
+  )
+}
+
+# Combine results
+all_contrasts <- bind_rows(all_contrasts)
+fit_status <- bind_rows(fit_status)
+
+saveRDS(all_contrasts, file.path(output_dir, "all_contrasts.rds"))
+write.csv(fit_status, file.path(output_dir, "fit_status.csv"),
+          row.names = FALSE)
+```
+
+
+
 # output viz
 ```{r}
 table(fit_status$success)
@@ -423,4 +732,5 @@ post_hoc_sum %>%
   ) 
 ggsave("post_hoc_baci.jpg")
 ```
+
 

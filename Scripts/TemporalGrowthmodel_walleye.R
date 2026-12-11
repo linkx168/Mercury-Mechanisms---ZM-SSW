@@ -26,6 +26,7 @@ dat <- read_csv(file.path("G:",
                           "MAISRC Mercury Pathways 53.2",
                           "Data",
                           "wae_growth_zm_data.csv"))
+
 dim(dat)
 
 #change data to match Ty's code
@@ -37,7 +38,7 @@ dat <- dat %>%
          'length' = length_1) %>% 
 mutate(ModelReach = factor(ModelReach))
 
-#quick look at aging strucutres 
+#quick look at aging structures 
 dat %>% 
   distinct(alk_age_str, aging_structure_1) %>% 
   arrange(alk_age_str) %>% 
@@ -222,6 +223,9 @@ year_lookup <- data.frame(
 )
 year_lookup
 #######################
+
+# saving data that go into model for post hoc baci
+#write_csv(dat, "model_data.csv")
 
 yrlab=dd.age$YR #add a column to label yr in length-age data for model coding
 for(y in 1:length(sim.yr)){
